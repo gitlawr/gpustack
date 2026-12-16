@@ -908,6 +908,8 @@ class ModelProviderCreate(ModelProviderUpdate):
 
 class ModelProvider(ModelProviderBase, BaseModelMixin, table=True):
     __tablename__ = "model_providers"
+    # Raw api_tokens are plaintext strings; Public exposes only SHA-256 hashes.
+    __watch_redacted_fields__: ClassVar[Tuple[str, ...]] = ("api_tokens",)
     __table_args__ = (
         # Provider names are unique within their owning Org — two Orgs
         # can each have an "openai" provider without colliding.

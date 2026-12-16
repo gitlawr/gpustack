@@ -3,7 +3,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 from sqlalchemy import JSON, Column, ForeignKey, Integer, String, UniqueConstraint
@@ -161,6 +161,8 @@ class CacheServiceBase(SQLModel):
 
 class CacheService(CacheServiceBase, BaseModelMixin, table=True):
     __tablename__ = "cache_services"
+    # Provider catalog declarations determine which config params are passwords.
+    __watch_redacted_fields__: ClassVar[Tuple[str, ...]] = ("config",)
     __table_args__ = (
         UniqueConstraint(
             "owner_principal_id", "name", name="uix_cache_services_name_per_owner"

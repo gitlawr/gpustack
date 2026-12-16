@@ -2,24 +2,34 @@ import asyncio
 from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import importlib
 from inspect import isawaitable
 import logging
 import math
+import types
 from typing import (
     AbstractSet,
+    Annotated,
     Any,
     AsyncGenerator,
     Awaitable,
     Callable,
+    ClassVar,
+    FrozenSet,
     Iterable,
     List,
     Optional,
+    Set,
+    Type,
     Union,
     Tuple,
+    get_args,
+    get_origin,
 )
 
 import anyio
+from pydantic import BaseModel, SecretBytes, SecretStr
 from sqlalchemy import func, event as sa_event, inspect
 from sqlmodel import SQLModel, and_, asc, col, desc, or_, select, text, exists
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -242,7 +252,122 @@ def _fuzzy_conditions(cls, fuzzy_fields: Optional[dict]) -> List:
     ]
 
 
+def _unwrap_optional(annotation: Any) -> Any:
+    """Strip outer Optional/Annotated wrappers to compare underlying field types."""
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        non_none = tuple(arg for arg in get_args(annotation) if arg is not type(None))
+        if len(non_none) == 1:
+            return _unwrap_optional(non_none[0])
+    if origin is Annotated:
+        args = get_args(annotation)
+        if args:
+            return _unwrap_optional(args[0])
+    return annotation
+
+
+def _contains_restricted_watch_type(
+    annotation: Any,
+    seen: Optional[FrozenSet[type]] = None,
+) -> bool:
+    """Return True when a field type tree contains SecretStr/SecretBytes or excluded fields."""
+    if annotation in (SecretStr, SecretBytes):
+        return True
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        visited = seen or frozenset()
+        if annotation in visited:
+            return False
+        redact_all, serializer_redacted = _public_serializer_redactions(annotation)
+        if redact_all or serializer_redacted:
+            return True
+        next_seen = visited | {annotation}
+        for field in annotation.model_fields.values():
+            if getattr(field, "exclude", False) or _contains_restricted_watch_type(
+                getattr(field, "annotation", None), next_seen
+            ):
+                return True
+        return False
+    origin = get_origin(annotation)
+    if origin is not None:
+        return any(
+            _contains_restricted_watch_type(arg, seen) for arg in get_args(annotation)
+        )
+    return False
+
+
+def _public_serializer_redactions(
+    public_class: Type[BaseModel],
+) -> Tuple[bool, FrozenSet[str]]:
+    """Return ``(redact_all, redacted_field_names)`` from Public serializers.
+
+    A ``@model_serializer`` or wildcard ``@field_serializer("*")`` transforms
+    the entire payload on serialization, so raw ORM history cannot be passed
+    through safely. Targeted ``@field_serializer`` decorators redact only the
+    fields they transform.
+    """
+    decorators = getattr(public_class, "__pydantic_decorators__", None)
+    if decorators is None:
+        return False, frozenset()
+    if getattr(decorators, "model_serializers", None):
+        return True, frozenset()
+    redacted: Set[str] = set()
+    for dec in getattr(decorators, "field_serializers", {}).values():
+        fields = getattr(getattr(dec, "info", None), "fields", ()) or ()
+        if "*" in fields:
+            return True, frozenset()
+        redacted.update(fields)
+    return False, frozenset(redacted)
+
+
+@lru_cache(maxsize=256)
+def _resolve_public_class(cls: Type[Any]) -> Optional[Type[BaseModel]]:
+    """Resolve and cache the sibling ``<Model>Public`` response model if defined."""
+    class_module = importlib.import_module(cls.__module__)
+    return getattr(class_module, f"{cls.__name__}Public", None)
+
+
+@lru_cache(maxsize=256)
+def _cached_watch_changed_fields_allowlist(cls: Type[Any]) -> FrozenSet[str]:
+    """Compute and cache safe watch ``changed_fields`` keys for a model class."""
+    redacted = frozenset(cls.__watch_redacted_fields__)
+    allowed: Set[str] = set(cls.__watch_extra_changed_fields__) - redacted
+    public_class = _resolve_public_class(cls)
+    if public_class is None:
+        return frozenset(allowed)
+
+    redact_all, serializer_redacted = _public_serializer_redactions(public_class)
+    if redact_all:
+        return frozenset(allowed)
+
+    orm_fields = getattr(cls, "model_fields", {})
+    for name, pub_field in public_class.model_fields.items():
+        if (
+            name in redacted
+            or name in serializer_redacted
+            or getattr(pub_field, "exclude", False)
+        ):
+            continue
+        pub_ann = getattr(pub_field, "annotation", None)
+        if _contains_restricted_watch_type(pub_ann):
+            continue
+        orm_field = orm_fields.get(name)
+        if orm_field is not None:
+            orm_ann = getattr(orm_field, "annotation", None)
+            if _contains_restricted_watch_type(orm_ann):
+                continue
+            if _unwrap_optional(orm_ann) != _unwrap_optional(pub_ann):
+                continue
+        allowed.add(name)
+    return frozenset(allowed)
+
+
 class ActiveRecordMixin(ImmutableFieldsMixin):
+    # Fields whose raw ORM history must never leave the watch stream even when
+    # their names appear on the Public model (e.g. runtime-redacted configs).
+    __watch_redacted_fields__: ClassVar[Tuple[str, ...]] = ()
+    # Explicitly allowed pre-projected synthetic changed_fields keys emitted by
+    # controllers that do not correspond to a column on the Public schema.
+    __watch_extra_changed_fields__: ClassVar[Tuple[str, ...]] = ()
     """ActiveRecordMixin provides a set of methods to interact with the database."""
 
     __config__ = None
@@ -1181,7 +1306,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             return Event(
                 type=event.type,
                 data=cls._convert_to_public_class(event.data),
-                changed_fields=event.changed_fields,
+                changed_fields=cls._project_watch_changed_fields(event.changed_fields),
                 id=event.id,
             )
         if known_delete:
@@ -1239,13 +1364,45 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         return not fuzzy_fields
 
     @classmethod
+    def _public_class(cls) -> Optional[Type[BaseModel]]:
+        """Resolve the sibling ``<Model>Public`` response model if defined."""
+        return _resolve_public_class(cls)
+
+    @classmethod
+    def _watch_changed_fields_allowlist(cls) -> FrozenSet[str]:
+        """Return field names safe to expose verbatim in public watch changed_fields.
+
+        Only non-excluded Public fields whose raw ORM representation matches the
+        Public schema without nested secrets or excluded sub-fields are retained.
+        Models without a sibling Public class default to an empty allowlist.
+        """
+        return _cached_watch_changed_fields_allowlist(cls)
+
+    @classmethod
+    def _project_watch_changed_fields(
+        cls, changed_fields: Optional[dict]
+    ) -> dict[str, Any]:
+        """Filter raw ORM changed_fields to public, unredacted fields only."""
+        if not changed_fields:
+            return {}
+        allowed = cls._watch_changed_fields_allowlist()
+        if not allowed:
+            return {}
+        public_class = cls._public_class()
+        pub_fields = public_class.model_fields if public_class is not None else {}
+        return {
+            key: value
+            for key, value in changed_fields.items()
+            if key in allowed and not getattr(pub_fields.get(key), "exclude", False)
+        }
+
+    @classmethod
     def _convert_to_public_class(cls, data: Any) -> Any:
         """Convert the instance to the corresponding Public class if it exists."""
         # If data is a dict (e.g., ID-only event), return as-is
         if isinstance(data, dict):
             return data
-        class_module = importlib.import_module(cls.__module__)
-        public_class = getattr(class_module, f"{cls.__name__}Public", None)
+        public_class = cls._public_class()
         return public_class.model_validate(data) if public_class else data
 
     @staticmethod

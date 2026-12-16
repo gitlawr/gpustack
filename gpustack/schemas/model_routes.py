@@ -1,6 +1,6 @@
 import re
 from enum import Enum
-from typing import ClassVar, Optional, Dict, Any, List, Set
+from typing import ClassVar, Optional, Dict, Any, List, Set, Tuple
 from pydantic import (
     BaseModel,
     Field as PydanticField,
@@ -312,6 +312,8 @@ class ModelRouteTargetBase(ModelRouteTargetCreate):
 
 class ModelRouteTarget(ModelRouteTargetBase, BaseModelMixin, table=True):
     __tablename__: ClassVar[str] = "model_route_targets"
+    # Controllers emit a pre-projected public model summary under "model".
+    __watch_extra_changed_fields__: ClassVar[Tuple[str, ...]] = ("model",)
     id: Optional[int] = Field(default=None, primary_key=True)
     model_route: "ModelRoute" = Relationship(
         back_populates="route_targets",
